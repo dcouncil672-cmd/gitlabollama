@@ -1,0 +1,82 @@
+# Self-hosted Open VSX registry for the GitLab Web IDE.
+#
+# Brings up:
+#   - PostgreSQL      (metadata database)
+#   - openvsx-server  (registry API on :8080)
+#   - openvsx-webui   (optional marketplace UI on :3000, proxied by server)
+#
+# The server is configured via registry/config/application.yml (mounted into
+# /home/openvsx/server/config). TLS is terminated by your existing reverse proxy
+# in front of git.wolkie.homes / openvsx.wolkie.homes (see README.md).
+#
+# Usage:
+#   docker compose -f registry/docker-compose.yml up -d
+#   docker compose -f registry/docker-compose.yml logs -f server
+#
+# After startup, publish the extension:
+#   ovsx publish --registryUrl https://openvsx.wolkie.homes extension/*.vsix
+# (you must first create a namespace + access token via the web UI)
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: openvsx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openvsx}
+      POSTGRES_DB: openvsx
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openvsx"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  server:
+    image: ghcr.io/eclipse-openvsx/openvsx-server:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Spring datasource – the server reads these via its application.yml.
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/openvsx
+      SPRING_DATASOURCE_USERNAME: openvsx
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-openvsx}
+      # Disable Elasticsearch (we use database search for this small private registry).
+      OVSX_ELASTICSEARCH_ENABLED: "false"
+      OVSX_DATABASESEARCH_ENABLED: "true"
+      # Local file storage for VSIX payloads.
+      OVSX_STORAGE_LOCAL_DIRECTORY: /home/openvsx/storage
+      # Mirror the public registry so the Web IDE can still install community extensions.
+      OVSX_MIRROR_ENABLED: "false"
+      OVSX_UPSTREAM_REGISTRY_URL: https://open-vsx.org
+      OVSX_VSCODE_GALLERY_URL: https://open-vsx.org
+    volumes:
+      - ./config/application.yml:/home/openvsx/server/config/application.yml:ro
+      - server-storage:/home/openvsx/storage
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS localhost:8080/actuator/health | grep -q UP || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  webui:
+    image: ghcr.io/eclipse-openvsx/openvsx-webui:latest
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    environment:
+      # The webui talks to the server API.
+      SERVER_API_URL: http://server:8080
+    ports:
+      - "3000:8080"
+
+volumes:
+  postgres-data:
+  server-storage:

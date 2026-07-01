@@ -1,0 +1,65 @@
+# Open VSX server configuration.
+# Mounted into the container at /home/openvsx/server/config/application.yml
+# Reference: https://github.com/eclipse-openvsx/openvsx/wiki/Deploying-Open-VSX
+
+server:
+  port: 8080
+
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+  jpa:
+    hibernate:
+      ddl-auto: update
+  servlet:
+    multipart:
+      max-request-size: 600MB
+      max-file-size: 600MB
+
+# Disable OAuth login so publishing is controlled by personal access tokens only.
+# To enable GitHub login, uncomment the spring.security.oauth2 block and supply
+# a GitHub OAuth app.
+# spring:
+#   security:
+#     oauth2:
+#       client:
+#         registration:
+#           github:
+#             client-id: ${GITHUB_CLIENT_ID}
+#             client-secret: ${GITHUB_CLIENT_SECRET}
+
+ovsx:
+  registry:
+    version: 1.0.0
+  # Database-backed search (no Elasticsearch needed for a small private registry).
+  elasticsearch:
+    enabled: false
+  databasesearch:
+    enabled: true
+  # Store VSIX files on the container filesystem (mounted volume).
+  storage:
+    local:
+      directory: /home/openvsx/storage
+  # Upstream public registry so the Web IDE can resolve community extensions not
+  # published to this private instance.
+  upstream:
+    registry: https://open-vsx.org
+  vscode:
+    gallery: https://open-vsx.org
+    update-public-ids: false
+  # Disable the nightly malicious-extension sweep (private registry, no scanning infra).
+  extension-control:
+    enabled: false
+  # Use the in-memory Caffeine cache (no Redis required).
+  caching:
+    redis:
+      enabled: false
+
+logging:
+  level:
+    org.eclipse.openvsx: INFO
+    org.springframework: WARN

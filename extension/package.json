@@ -1,0 +1,98 @@
+{
+  "name": "ollama-gitlab-web-ide",
+  "displayName": "Ollama (GitLab Web IDE)",
+  "description": "Ollama language model provider for the GitLab Web IDE. Connects the in-browser Web IDE chat to your Ollama server.",
+  "publisher": "wolkie",
+  "version": "0.0.1",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://git.wolkie.homes/home/gitlabollama.git"
+  },
+  "engines": {
+    "vscode": "^1.120.0"
+  },
+  "categories": ["AI", "Machine Learning", "Other"],
+  "keywords": ["ollama", "llm", "chat", "gitlab", "web-ide"],
+  "extensionKind": ["workspace"],
+  "browser": "./dist/web/extension.js",
+  "contributes": {
+    "languageModelChatProviders": [
+      {
+        "vendor": "ollama-models",
+        "displayName": "Ollama",
+        "configuration": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "title": "Ollama URL",
+              "default": "https://ollama.wolkie.homes",
+              "description": "Base URL for the Ollama server reachable from the browser."
+            },
+            "models": {
+              "type": "array",
+              "title": "Models",
+              "description": "Optional model names to expose from this Ollama server. When omitted, all /api/tags models are exposed.",
+              "items": { "type": "string" }
+            },
+            "headers": {
+              "type": "object",
+              "title": "Headers",
+              "default": {},
+              "description": "Additional HTTP headers to include with Ollama model discovery and chat requests.",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        }
+      }
+    ],
+    "configuration": [
+      {
+        "title": "Ollama",
+        "properties": {
+          "ollama.endpoint": {
+            "type": "string",
+            "default": "https://ollama.wolkie.homes",
+            "description": "Base URL for the Ollama server, reachable from the browser. Provider configuration from VS Code takes precedence when present."
+          },
+          "ollama.headers": {
+            "type": "object",
+            "default": {},
+            "description": "Additional HTTP headers to include with Ollama model discovery and chat requests.",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "ollama.refreshModels",
+        "title": "Ollama: Refresh Models"
+      },
+      {
+        "command": "ollama.diagnoseModels",
+        "title": "Ollama: Diagnose Models"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run package-web",
+    "compile-web": "npm run check-types && node esbuild.js",
+    "watch-web": "npm-run-all -p watch-web:*",
+    "watch-web:esbuild": "node esbuild.js --watch",
+    "watch-web:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package-web": "npm run check-types && node esbuild.js --production",
+    "check-types": "tsc --noEmit",
+    "package": "npm run package-web && npx @vscode/vsce package --no-yarn"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.120.0",
+    "esbuild": "^0.25.0",
+    "npm-run-all": "^4.1.5",
+    "ovsx": "^0.10.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.8.0"
+  }
+}
