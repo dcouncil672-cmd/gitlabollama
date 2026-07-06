@@ -1,51 +1,42 @@
 {
   "name": "ollama-gitlab-web-ide",
   "displayName": "Ollama (GitLab Web IDE)",
-  "description": "Ollama language model provider for the GitLab Web IDE. Connects the in-browser Web IDE chat to your Ollama server.",
+  "description": "Adds an @ollama chat participant to the GitLab Web IDE that talks to your Ollama server.",
   "publisher": "wolkie",
-  "version": "0.0.1",
+  "version": "0.3.7",
   "license": "MIT",
   "icon": "images/icon.png",
   "repository": {
     "type": "git",
-    "url": "https://git.wolkie.homes/home/gitlabollama.git"
+    "url": "https://github.com/wolkie/ollama-gitlab-web-ide.git"
   },
   "engines": {
-    "vscode": "^1.120.0"
+    "vscode": "^1.94.0"
   },
   "categories": ["AI", "Machine Learning", "Other"],
   "keywords": ["ollama", "llm", "chat", "gitlab", "web-ide"],
   "extensionKind": ["workspace"],
   "browser": "./dist/web/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:ollama.openChat",
+    "onCommand:ollama.refreshModels",
+    "onCommand:ollama.selectModel",
+    "onCommand:ollama.diagnoseModels"
+  ],
   "contributes": {
-    "languageModelChatProviders": [
+    "chatParticipants": [
       {
-        "vendor": "ollama-models",
-        "displayName": "Ollama",
-        "configuration": {
-          "type": "object",
-          "properties": {
-            "url": {
-              "type": "string",
-              "title": "Ollama URL",
-              "default": "https://ollama.wolkie.homes",
-              "description": "Base URL for the Ollama server reachable from the browser."
-            },
-            "models": {
-              "type": "array",
-              "title": "Models",
-              "description": "Optional model names to expose from this Ollama server. When omitted, all /api/tags models are exposed.",
-              "items": { "type": "string" }
-            },
-            "headers": {
-              "type": "object",
-              "title": "Headers",
-              "default": {},
-              "description": "Additional HTTP headers to include with Ollama model discovery and chat requests.",
-              "additionalProperties": { "type": "string" }
-            }
+        "id": "ollama",
+        "name": "ollama",
+        "description": "Chat with models on your Ollama server",
+        "isSticky": true,
+        "commands": [
+          {
+            "name": "model",
+            "description": "Select which Ollama model to use"
           }
-        }
+        ]
       }
     ],
     "configuration": [
@@ -54,13 +45,13 @@
         "properties": {
           "ollama.endpoint": {
             "type": "string",
-            "default": "https://ollama.wolkie.homes",
-            "description": "Base URL for the Ollama server, reachable from the browser. Provider configuration from VS Code takes precedence when present."
+            "default": "http://localhost:11434",
+            "description": "Base URL for the Ollama server, reachable from the browser. For remote servers, use the full URL (e.g. https://my-ollama-server.com)."
           },
           "ollama.headers": {
             "type": "object",
             "default": {},
-            "description": "Additional HTTP headers to include with Ollama model discovery and chat requests.",
+            "description": "Additional HTTP headers to include with Ollama requests.",
             "additionalProperties": { "type": "string" }
           }
         }
@@ -70,6 +61,14 @@
       {
         "command": "ollama.refreshModels",
         "title": "Ollama: Refresh Models"
+      },
+      {
+        "command": "ollama.selectModel",
+        "title": "Ollama: Select Model"
+      },
+      {
+        "command": "ollama.openChat",
+        "title": "Ollama: Open Chat"
       },
       {
         "command": "ollama.diagnoseModels",
@@ -88,7 +87,7 @@
     "package": "npm run package-web && npx @vscode/vsce package --no-yarn"
   },
   "devDependencies": {
-    "@types/vscode": "^1.120.0",
+    "@types/vscode": "^1.94.0",
     "esbuild": "^0.25.0",
     "npm-run-all": "^4.1.5",
     "ovsx": "^0.10.0",

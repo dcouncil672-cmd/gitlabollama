@@ -2,12 +2,16 @@
 #
 # Brings up:
 #   - PostgreSQL      (metadata database)
-#   - openvsx-server  (registry API on :8080)
-#   - openvsx-webui   (optional marketplace UI on :3000, proxied by server)
+#   - openvsx-server  (registry API, internal :8080, host :8099)
+#   - openvsx-webui   (marketplace SPA, internal :3000, host :3020)
 #
 # The server is configured via registry/config/application.yml (mounted into
-# /home/openvsx/server/config). TLS is terminated by your existing reverse proxy
-# in front of git.wolkie.homes / openvsx.wolkie.homes (see README.md).
+# /home/openvsx/server/config). The server proxies SPA/frontend routes to the
+# webui, so only the server needs to be exposed publicly (see README.md).
+#
+# Host ports are non-default (8099/3020) to match this deployment. Nginx Proxy
+# Manager routes https://openvsx.wolkie.homes → server :8099 (the single entry
+# point). The webui :3020 is only needed for the publishing token flow.
 #
 # Usage:
 #   docker compose -f registry/docker-compose.yml up -d
@@ -15,7 +19,8 @@
 #
 # After startup, publish the extension:
 #   ovsx publish --registryUrl https://openvsx.wolkie.homes extension/*.vsix
-# (you must first create a namespace + access token via the web UI)
+# (you must first create a namespace + access token via the web UI at
+#  http://192.168.1.26:3020 or via https://openvsx.wolkie.homes if you route it)
 
 services:
   postgres:
@@ -47,17 +52,21 @@ services:
       # Disable Elasticsearch (we use database search for this small private registry).
       OVSX_ELASTICSEARCH_ENABLED: "false"
       OVSX_DATABASESEARCH_ENABLED: "true"
-      # Local file storage for VSIX payloads.
+      # Local file storage for VSIX payloads (must match the mounted volume).
       OVSX_STORAGE_LOCAL_DIRECTORY: /home/openvsx/storage
+
       # Mirror the public registry so the Web IDE can still install community extensions.
       OVSX_MIRROR_ENABLED: "false"
       OVSX_UPSTREAM_REGISTRY_URL: https://open-vsx.org
       OVSX_VSCODE_GALLERY_URL: https://open-vsx.org
+      # Tell the server where the webui is so it can proxy SPA/frontend routes to it.
+      # Use the container name on the compose network.
+      OVSX_WEBUI_URL: http://webui:3000
     volumes:
       - ./config/application.yml:/home/openvsx/server/config/application.yml:ro
       - server-storage:/home/openvsx/storage
     ports:
-      - "8080:8080"
+      - "8099:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS localhost:8080/actuator/health | grep -q UP || exit 1"]
       interval: 15s
@@ -72,10 +81,10 @@ services:
       server:
         condition: service_healthy
     environment:
-      # The webui talks to the server API.
+      # The webui talks to the server API over the compose network.
       SERVER_API_URL: http://server:8080
     ports:
-      - "3000:8080"
+      - "3020:3000"
 
 volumes:
   postgres-data:

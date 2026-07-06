@@ -4,6 +4,12 @@
 
 server:
   port: 8080
+  # Trust X-Forwarded-Host / X-Forwarded-Proto / X-Forwarded-Port from the
+  # reverse proxy (Nginx Proxy Manager) so the server builds public URLs as
+  # https://openvsx.wolkie.homes/... instead of http://<host>:80/...
+  # Without this, generated download/icon URLs use plain http on port 80 and
+  # the HTTPS Web IDE blocks them as mixed content ("Failed to fetch").
+  forward-headers-strategy: NATIVE
 
 spring:
   datasource:
@@ -35,12 +41,22 @@ spring:
 ovsx:
   registry:
     version: 1.0.0
+  # The web UI base URL. The server proxies frontend SPA routes to this URL,
+  # so you only need to expose the server publicly. Use the compose-network
+  # container name here (matches the webui service in docker-compose.yml).
+  webui:
+    url: ${OVSX_WEBUI_URL:http://webui:3000}
   # Database-backed search (no Elasticsearch needed for a small private registry).
   elasticsearch:
     enabled: false
   databasesearch:
     enabled: true
   # Store VSIX files on the container filesystem (mounted volume).
+  # IMPORTANT: set this as a literal value (not via env var indirection) so it
+  # always wins over any built-in default in the docker image. Without this,
+  # the server falls back to /tmp/ovsx (ephemeral) — files are lost on restart
+  # and downloads 500 with NoSuchFileException. This path MUST match the
+  # `server-storage` volume mount in docker-compose.yml.
   storage:
     local:
       directory: /home/openvsx/storage

@@ -104,7 +104,12 @@ export class OllamaClient {
 
     constructor(opts: OllamaClientOptions) {
         this.host = (opts.host || 'http://127.0.0.1:11434').replace(/\/+$/, '');
-        this.headers = { 'Content-Type': 'application/json', ...(opts.headers ?? {}) };
+        // Use text/plain instead of application/json so the POST is a CORS
+        // "simple request" (no preflight OPTIONS). Ollama's Go server parses
+        // the JSON body regardless of the Content-Type header, so this works.
+        // Without this, the browser sends a preflight that some reverse proxies
+        // or Ollama versions mishandle in the WebWorker context → "Failed to fetch".
+        this.headers = { 'Content-Type': 'text/plain', ...(opts.headers ?? {}) };
         this.fetchImpl = opts.fetch ?? fetch.bind(globalThis);
         this.signal = opts.signal;
     }
