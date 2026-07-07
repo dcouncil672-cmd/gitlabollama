@@ -16,6 +16,10 @@ export class OllamaChatPanel {
     public static readonly viewType = 'ollamaChat';
     private static instance: OllamaChatPanel | undefined;
 
+    public static getInstance(): OllamaChatPanel | undefined {
+        return OllamaChatPanel.instance;
+    }
+
     private readonly panel: vscode.WebviewPanel;
     private readonly extensionUri: vscode.Uri;
     private readonly context: vscode.ExtensionContext;
@@ -215,7 +219,21 @@ export class OllamaChatPanel {
 
         const settings = vscode.workspace.getConfiguration('ollama');
         const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
-        const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
+        // Build headers, injecting API key from per-endpoint storage as Authorization if available
+        const headers: Record<string, string> = {};
+        const customHeaders = settings.get<Record<string, string>>('headers', {}) ?? {};
+        for (const [key, value] of Object.entries(customHeaders)) {
+            headers[key] = value;
+        }
+        // Get API key for this specific endpoint
+        const stateKey = 'ollama.apiKey.' + endpoint.replace(/[^a-zA-Z0-9]/g, '_');
+        let apiKey = await this.context.secrets.get(stateKey) ?? '';
+        if (!apiKey) {
+            apiKey = this.context.globalState.get<string>(stateKey, '') ?? '';
+        }
+        if (apiKey && !headers['Authorization'] && !headers['authorization']) {
+            headers['Authorization'] = `Bearer ${apiKey}`;
+        }
 
         if (!this.selectedModel) {
             if (this.models.length === 0) {
@@ -230,7 +248,8 @@ export class OllamaChatPanel {
 
         // Set up abort controller for cancellation
         this.currentAbortController = new AbortController();
-        const client = new OllamaClient({ host: endpoint, headers, fetch, signal: this.currentAbortController.signal });
+        const apiFormat = vscode.workspace.getConfiguration('ollama').get<'ollama' | 'openai'>('apiFormat', 'ollama') ?? 'ollama';
+        const client = new OllamaClient({ host: endpoint, headers, fetch, signal: this.currentAbortController.signal, apiFormat });
         try {
             const stream = client.chat({
                 model: this.selectedModel,

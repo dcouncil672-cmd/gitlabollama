@@ -21,13 +21,56 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     let cachedModels: OllamaModelTag[] = [];
     let selectedModel: string | undefined;
     let modelsCacheTime = 0;
+    let isRefreshing = false; // Debounce flag to prevent duplicate refreshes
     const MODELS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
+    // Helper: get the API key for a specific endpoint (stored per-endpoint)
+    async function getApiKey(endpoint: string): Promise<string> {
+        // Normalize endpoint to a safe key
+        const key = 'ollama.apiKey.' + endpoint.replace(/[^a-zA-Z0-9]/g, '_');
+        // Try SecretStorage first, fall back to globalState
+        let apiKey = await context.secrets.get(key) ?? '';
+        if (!apiKey) {
+            apiKey = context.globalState.get<string>(key, '') ?? '';
+        }
+        return apiKey;
+    }
+
+    // Helper: store API key for a specific endpoint
+    async function setApiKey(endpoint: string, key: string): Promise<void> {
+        const stateKey = 'ollama.apiKey.' + endpoint.replace(/[^a-zA-Z0-9]/g, '_');
+        try { await context.secrets.store(stateKey, key); } catch { /* SecretStorage may not work in WebWorker */ }
+        await context.globalState.update(stateKey, key);
+    }
+
+    // Helper: build headers from settings, injecting API key as Authorization header
+    async function buildHeaders(settings: vscode.WorkspaceConfiguration): Promise<Record<string, string>> {
+        // Create a fresh object (settings.get may return a frozen proxy)
+        const headers: Record<string, string> = {};
+        const customHeaders = settings.get<Record<string, string>>('headers', {}) ?? {};
+        for (const [key, value] of Object.entries(customHeaders)) {
+            headers[key] = value;
+        }
+        // Get API key for the current endpoint
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
+        const apiKey = await getApiKey(endpoint);
+        if (apiKey && !headers['Authorization'] && !headers['authorization']) {
+            headers['Authorization'] = `Bearer ${apiKey}`;
+        }
+        return headers;
+    }
+
     async function refreshModels(): Promise<OllamaModelTag[]> {
+        if (isRefreshing) {
+            output.appendLine('Ollama: refresh already in progress, skipping duplicate.');
+            return cachedModels;
+        }
+        isRefreshing = true;
         const settings = vscode.workspace.getConfiguration('ollama');
         const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
-        const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
-        const client = new OllamaClient({ host: endpoint, headers, fetch });
+        const headers = await buildHeaders(settings);
+        const apiFormat = settings.get<'ollama' | 'openai'>('apiFormat', 'ollama') ?? 'ollama';
+        const client = new OllamaClient({ host: endpoint, headers, fetch, apiFormat });
         try {
             const list = await client.list();
             cachedModels = (list.models ?? []).filter(
@@ -38,10 +81,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             }
             output.appendLine(`Ollama: discovered ${cachedModels.length} model(s) from ${endpoint}.`);
             modelsCacheTime = Date.now();
+            isRefreshing = false;
             return cachedModels;
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             output.appendLine(`Ollama: failed to list models from ${endpoint}: ${msg}`);
+            isRefreshing = false;
             return [];
         }
     }
@@ -59,7 +104,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const participant = vscode.chat.createChatParticipant('ollama', async (request, chatContext, stream, token) => {
         const settings = vscode.workspace.getConfiguration('ollama');
         const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
-        const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
+        const headers = await buildHeaders(settings);
 
         let model = selectedModel;
         if (!model || model.trim().length === 0) {
@@ -74,7 +119,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
 
         const messages = await buildMessages(request, chatContext, output);
-        const client = new OllamaClient({ host: endpoint, headers, fetch, signal: tokenToAbortSignal(token) });
+        const apiFormat = settings.get<'ollama' | 'openai'>('apiFormat', 'ollama') ?? 'ollama';
+        const client = new OllamaClient({ host: endpoint, headers, fetch, signal: tokenToAbortSignal(token), apiFormat });
 
         stream.markdown(`*Talking to **${model}** on \`${endpoint}\`...*\n\n`);
         output.appendLine(`Ollama: sending chat request to ${model} at ${endpoint}.`);
@@ -110,6 +156,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const refreshCommand = vscode.commands.registerCommand('ollama.refreshModels', async () => {
         const models = await refreshModels();
         vscode.window.showInformationMessage(`Ollama: found ${models.length} model(s).`);
+        // Push updated models to the chat panel if it's open
+        const panel = OllamaChatPanel.getInstance(); if (panel) {
+            panel.updateModels(models, selectedModel);
+        }
     });
 
     const selectModelCommand = vscode.commands.registerCommand('ollama.selectModel', async () => {
@@ -124,10 +174,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             detail: m.details?.family ?? '',
             picked: m.name === selectedModel,
         }));
-        const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Select an Ollama model' });
+        const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Select a model' });
         if (picked) {
             selectedModel = picked.label;
             vscode.window.showInformationMessage(`Ollama: selected model ${selectedModel}.`);
+            // Push updated model selection to the chat panel if it's open
+            const panel = OllamaChatPanel.getInstance(); if (panel) {
+                panel.updateModels(models, selectedModel);
+            }
         }
     });
 
@@ -140,14 +194,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         output.appendLine('--- Diagnostics ---');
         const settings = vscode.workspace.getConfiguration('ollama');
         const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
-        const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
+        const headers = await buildHeaders(settings);
+        const apiFormat = settings.get<'ollama' | 'openai'>('apiFormat', 'ollama') ?? 'ollama';
         output.appendLine(`Configured endpoint: ${endpoint}`);
+        output.appendLine(`API format: ${apiFormat}`);
+        output.appendLine(`Headers keys: ${Object.keys(headers).join(', ') || '(none)'}`);
         // Mask sensitive headers to avoid leaking tokens in logs
         const maskedHeaders: Record<string, string> = {};
         const sensitiveKeys = ['authorization', 'x-api-key', 'token', 'cookie', 'set-cookie'];
         for (const [key, value] of Object.entries(headers)) {
             if (sensitiveKeys.some(s => key.toLowerCase().includes(s))) {
-                maskedHeaders[key] = value.length > 8 ? value.substring(0, 4) + '****' + value.substring(value.length - 4) : '****';
+                maskedHeaders[key] = value.length > 12 ? value.substring(0, 8) + '...' + value.substring(value.length - 4) : '****';
             } else {
                 maskedHeaders[key] = value;
             }
@@ -155,7 +212,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         output.appendLine(`Headers: ${JSON.stringify(maskedHeaders)}`);
         output.appendLine(`Selected model: ${selectedModel ?? '(none)'}`);
 
-        const client = new OllamaClient({ host: endpoint, headers, fetch });
+        const client = new OllamaClient({ host: endpoint, headers, fetch, apiFormat });
         try {
             const version = await client.version();
             output.appendLine(`Ollama version: ${version.version}`);
@@ -177,7 +234,112 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         output.appendLine('--- End Diagnostics ---');
     });
 
-    context.subscriptions.push(participant, refreshCommand, selectModelCommand, openChatCommand, diagnoseCommand, output);
+    const setApiKeyCommand = vscode.commands.registerCommand('ollama.setApiKey', async () => {
+        const settings = vscode.workspace.getConfiguration('ollama');
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
+        const existingKey = await getApiKey(endpoint);
+        const key = await vscode.window.showInputBox({
+            prompt: `Enter API key for ${endpoint} (stored securely, not visible in settings)`,
+            password: true,
+            placeHolder: 'sk-...',
+            ignoreFocusOut: true,
+            value: existingKey,
+        });
+        if (key !== undefined) {
+            await setApiKey(endpoint, key);
+            output.appendLine(`Ollama: API key ${key ? 'stored' : 'cleared'} for ${endpoint} (length: ${key.length}).`);
+            vscode.window.showInformationMessage(key ? `Ollama: API key stored for ${endpoint}.` : 'Ollama: API key cleared.');
+        }
+    });
+
+    const switchBackendCommand = vscode.commands.registerCommand('ollama.switchBackend', async () => {
+        const settings = vscode.workspace.getConfiguration('ollama');
+        const backends = settings.get<Record<string, { endpoint: string; apiFormat: 'ollama' | 'openai'; headers?: Record<string, string> }>>('backends', {}) ?? {};
+        const currentEndpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
+
+        // Build quick pick items: configured backends + current settings + custom
+        const items: Array<{ label: string; description: string; detail: string; backend?: { endpoint: string; apiFormat: string; headers?: Record<string, string> } } | { label: string; description: string; detail: string; isCustom: boolean }> = [];
+
+        // Add configured backends
+        for (const [name, backend] of Object.entries(backends)) {
+            items.push({
+                label: name,
+                description: backend.apiFormat,
+                detail: backend.endpoint,
+                backend,
+            });
+        }
+
+        // Add current configuration as an option
+        const currentFormat = settings.get<'ollama' | 'openai'>('apiFormat', 'ollama') ?? 'ollama';
+        items.push({
+            label: 'Current Settings',
+            description: currentFormat,
+            detail: currentEndpoint,
+        });
+
+        // Add custom option
+        items.push({
+            label: 'Custom...',
+            description: 'Enter endpoint manually',
+            detail: '',
+            isCustom: true,
+        });
+
+        const picked = await vscode.window.showQuickPick(items, {
+            placeHolder: `Switch backend (current: ${currentEndpoint})`,
+        });
+        if (!picked) return;
+
+        let endpoint: string;
+        let apiFormat: 'ollama' | 'openai';
+        let headers: Record<string, string> = {};
+
+        if ('isCustom' in picked && picked.isCustom) {
+            endpoint = await vscode.window.showInputBox({
+                prompt: 'Enter endpoint URL',
+                value: currentEndpoint,
+                ignoreFocusOut: true,
+            }) ?? '';
+            if (!endpoint) return;
+            const formatPick = await vscode.window.showQuickPick(
+                ['ollama', 'openai'],
+                { placeHolder: 'Select API format' },
+            );
+            if (!formatPick) return;
+            apiFormat = formatPick as 'ollama' | 'openai';
+        } else if ('backend' in picked && picked.backend) {
+            endpoint = picked.backend.endpoint;
+            apiFormat = picked.backend.apiFormat as 'ollama' | 'openai';
+            headers = picked.backend.headers ?? {};
+        } else {
+            return; // Current Settings selected
+        }
+
+        // Apply the new settings (the config change listener will auto-refresh)
+        await settings.update('endpoint', endpoint, vscode.ConfigurationTarget.Global);
+        await settings.update('apiFormat', apiFormat, vscode.ConfigurationTarget.Global);
+        await settings.update('headers', headers, vscode.ConfigurationTarget.Global);
+
+        // Clear the selected model (config change listener will refresh and push to chat panel)
+        selectedModel = undefined;
+        vscode.window.showInformationMessage(`Ollama: switched to ${endpoint} (${apiFormat}).`);
+    });
+
+    // Listen for configuration changes - auto-refresh models and update chat panel
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration(async (e) => {
+            if (e.affectsConfiguration('ollama.endpoint') || e.affectsConfiguration('ollama.apiFormat') || e.affectsConfiguration('ollama.headers')) {
+                output.appendLine('Ollama: configuration changed, refreshing models...');
+                const models = await refreshModels();
+                const panel = OllamaChatPanel.getInstance(); if (panel) {
+                    panel.updateModels(models, selectedModel);
+                }
+            }
+        }),
+    );
+
+    context.subscriptions.push(participant, refreshCommand, selectModelCommand, openChatCommand, diagnoseCommand, setApiKeyCommand, switchBackendCommand, output);
     output.appendLine('Ollama chat participant activated. Use @ollama in the Web IDE chat.');
 }
 

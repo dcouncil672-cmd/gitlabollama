@@ -84,6 +84,7 @@ export interface OllamaClientOptions {
     headers?: Record<string, string>;
     fetch?: typeof fetch;
     signal?: AbortSignal;
+    apiFormat?: 'ollama' | 'openai';
 }
 
 function joinUrl(base: string, path: string): string {
@@ -101,6 +102,7 @@ export class OllamaClient {
     private readonly headers: Record<string, string>;
     private readonly fetchImpl: typeof fetch;
     private readonly signal?: AbortSignal;
+    private readonly apiFormat: 'ollama' | 'openai';
 
     constructor(opts: OllamaClientOptions) {
         // Auto-prepend http:// if no protocol specified
@@ -109,30 +111,37 @@ export class OllamaClient {
             host = 'http://' + host;
         }
         this.host = host.replace(/\/+$/, '');
-        // Use text/plain instead of application/json so the POST is a CORS
-        // "simple request" (no preflight OPTIONS). Ollama's Go server parses
-        // the JSON body regardless of the Content-Type header, so this works.
-        // Without this, the browser sends a preflight that some reverse proxies
-        // or Ollama versions mishandle in the WebWorker context - "Failed to fetch".
-        this.headers = { 'Content-Type': 'text/plain', ...(opts.headers ?? {}) };
+        this.apiFormat = opts.apiFormat ?? 'ollama';
+        // For Ollama: use text/plain to avoid CORS preflight (Ollama parses JSON regardless of Content-Type)
+        // For OpenAI: use application/json (OpenAI API requires it)
+        this.headers = { 'Content-Type': this.apiFormat === 'openai' ? 'application/json' : 'text/plain', ...(opts.headers ?? {}) };
         this.fetchImpl = opts.fetch ?? fetch.bind(globalThis);
         this.signal = opts.signal;
+        this.apiFormat = opts.apiFormat ?? 'ollama';
     }
 
     async version(): Promise<OllamaVersionResponse> {
-        const res = await this.fetchImpl(joinUrl(this.host, '/api/version'), {
+        // For OpenAI format, the endpoint already includes /v1, so just append /models
+        const path = this.apiFormat === 'openai' ? '/models' : '/api/version';
+        const res = await this.fetchImpl(joinUrl(this.host, path), {
             method: 'GET',
             headers: this.headers,
             signal: this.signal,
         });
         if (!res.ok) {
             throw await this.toError(res);
+        }
+        if (this.apiFormat === 'openai') {
+            // OpenAI/llama.cpp doesn't have a version endpoint; return a placeholder
+            return { version: 'openai-compatible' };
         }
         return (await res.json()) as OllamaVersionResponse;
     }
 
     async list(): Promise<OllamaListResponse> {
-        const res = await this.fetchImpl(joinUrl(this.host, '/api/tags'), {
+        // For OpenAI format, the endpoint already includes /v1, so just append /models
+        const path = this.apiFormat === 'openai' ? '/models' : '/api/tags';
+        const res = await this.fetchImpl(joinUrl(this.host, path), {
             method: 'GET',
             headers: this.headers,
             signal: this.signal,
@@ -140,7 +149,17 @@ export class OllamaClient {
         if (!res.ok) {
             throw await this.toError(res);
         }
-        return (await res.json()) as OllamaListResponse;
+        const data = await res.json();
+        if (this.apiFormat === 'openai') {
+            // Convert OpenAI format { data: [{ id: "model-name" }] } to Ollama format
+            const openaiData = data as { data?: Array<{ id: string }> };
+            const models: OllamaModelTag[] = (openaiData.data ?? []).map((m) => ({
+                name: m.id,
+                model: m.id,
+            }));
+            return { models };
+        }
+        return data as OllamaListResponse;
     }
 
     async show(model: string): Promise<OllamaShowResponse> {
@@ -157,10 +176,19 @@ export class OllamaClient {
     }
 
     /**
-     * Streaming chat. Yields response chunks. Uses the browser fetch streaming
-     * API to read the newline-delimited JSON (`application/x-ndjson`) stream.
+     * Streaming chat. Yields response chunks.
+     * - Ollama format: NDJSON (one JSON object per line)
+     * - OpenAI format: SSE (data: {JSON}\n\n lines, ending with data: [DONE])
      */
     async *chat(req: OllamaChatRequest): AsyncGenerator<OllamaChatResponseChunk, void, unknown> {
+        if (this.apiFormat === 'openai') {
+            yield* this.chatOpenAI(req);
+        } else {
+            yield* this.chatOllama(req);
+        }
+    }
+
+    private async *chatOllama(req: OllamaChatRequest): AsyncGenerator<OllamaChatResponseChunk, void, unknown> {
         const res = await this.fetchImpl(joinUrl(this.host, '/api/chat'), {
             method: 'POST',
             headers: this.headers,
@@ -171,16 +199,14 @@ export class OllamaClient {
             throw await this.toError(res);
         }
         if (!res.body) {
-            // Fallback: no streaming support, parse single JSON object.
             const data = (await res.json()) as OllamaChatResponseChunk;
             yield data;
             return;
         }
-
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
-        const MAX_BUFFER = 10_000_000; // 10MB safety limit
+        const MAX_BUFFER = 10_000_000;
         try {
             for (;;) {
                 const { value, done } = await reader.read();
@@ -190,7 +216,6 @@ export class OllamaClient {
                     throw new Error('Ollama stream buffer exceeded 10MB limit');
                 }
                 let idx: number;
-                // Ollama streams one JSON object per line.
                 while ((idx = buffer.indexOf('\n')) >= 0) {
                     const line = buffer.slice(0, idx).trim();
                     buffer = buffer.slice(idx + 1);
@@ -208,6 +233,79 @@ export class OllamaClient {
                     yield JSON.parse(tail) as OllamaChatResponseChunk;
                 } catch {
                     /* ignore */
+                }
+            }
+        } finally {
+            reader.releaseLock();
+        }
+    }
+
+    private async *chatOpenAI(req: OllamaChatRequest): AsyncGenerator<OllamaChatResponseChunk, void, unknown> {
+        // Convert Ollama chat request to OpenAI format
+        const openaiReq = {
+            model: req.model,
+            messages: req.messages.map(m => ({ role: m.role, content: m.content })),
+            stream: true,
+        };
+        const res = await this.fetchImpl(joinUrl(this.host, '/chat/completions'), {
+            method: 'POST',
+            headers: this.headers,
+            body: JSON.stringify(openaiReq),
+            signal: this.signal,
+        });
+        if (!res.ok) {
+            throw await this.toError(res);
+        }
+        if (!res.body) {
+            // Non-streaming fallback
+            const data = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
+            const content = data.choices?.[0]?.message?.content ?? '';
+            yield { message: { role: 'assistant', content }, done: true };
+            return;
+        }
+        // Parse SSE stream: lines starting with "data: "
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const MAX_BUFFER = 10_000_000;
+        try {
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true });
+                if (buffer.length > MAX_BUFFER) {
+                    throw new Error('Stream buffer exceeded 10MB limit');
+                }
+                // SSE events are separated by double newlines
+                let idx: number;
+                while ((idx = buffer.indexOf('\n')) >= 0) {
+                    const line = buffer.slice(0, idx).trim();
+                    buffer = buffer.slice(idx + 1);
+                    if (line.length === 0) continue;
+                    if (!line.startsWith('data:')) continue;
+                    const dataStr = line.slice(5).trim();
+                    if (dataStr === '[DONE]') {
+                        yield { message: { role: 'assistant', content: '' }, done: true };
+                        return;
+                    }
+                    try {
+                        const sse = JSON.parse(dataStr) as {
+                            choices?: Array<{
+                                delta?: { content?: string };
+                                finish_reason?: string | null;
+                            }>;
+                        };
+                        const delta = sse.choices?.[0]?.delta;
+                        const finishReason = sse.choices?.[0]?.finish_reason;
+                        if (delta?.content) {
+                            yield { message: { role: 'assistant', content: delta.content }, done: false };
+                        }
+                        if (finishReason) {
+                            yield { message: { role: 'assistant', content: '' }, done: true };
+                        }
+                    } catch {
+                        // Ignore malformed SSE line
+                    }
                 }
             }
         } finally {

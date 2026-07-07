@@ -1,159 +1,145 @@
-# Ollama for the GitLab Web IDE
+# Ollama / OpenAI Chat for GitLab Web IDE
 
-A port of the official [Ollama VS Code extension](https://marketplace.visualstudio.com/items?itemName=ollama.ollama) that runs **inside the GitLab Web IDE** (the in-browser VS Code editor).
-
-It connects to your Ollama server and provides a chat panel where you can talk to your models while editing code in the browser — with full file context support (attach files, active editor, or selections).
+Chat with **Ollama**, **llama.cpp**, **OpenAI**, or any OpenAI-compatible LLM server — right from the GitLab Web IDE. Includes file context support, code apply/create, markdown rendering, and chat session persistence.
 
 ```
-┌────────────────────────────────────────────────────────────┐
-│  Browser  (GitLab Web IDE)                                  │
-│   └─ Web extension host (WebWorker)                         │
-│       └─ Ollama extension ──fetch──► your Ollama server     │
-│                                                             │
-│  GitLab CE  (self-hosted or gitlab.com)                     │
-│   └─ Extension Marketplace                                 │
-│       └─ registry URL ──► Open VSX (self-hosted or public)  │
-└────────────────────────────────────────────────────────────┘
++-----------------------------------------------+
+|  GitLab Web IDE (browser)                    |
+|    Web extension host (WebWorker)             |
+|      Chat panel  <--fetch-->  LLM server     |
+|                                               |
+|  Supports: Ollama, llama.cpp, OpenAI, vLLM   |
++-----------------------------------------------+
 ```
 
 ## Features
 
-- **Chat panel** with streaming responses (and non-streaming fallback)
-- **File context**: Attach workspace files, include the active editor, or include selected text
-- **Model selection**: Pick from any model on your Ollama server
-- **Works in the browser**: Uses only stable VS Code APIs (no proposed APIs needed)
-- **CORS-friendly**: Uses `Content-Type: text/plain` to avoid CORS preflight issues in WebWorkers
+- **Chat panel** with streaming responses and markdown rendering
+- **Multi-backend support** — switch between Ollama and OpenAI backends without restarting
+- **File context** — attach workspace files, include the active editor, or include selected text
+- **Code apply** — review and apply LLM-suggested changes via diff views
+- **Code creation** — create new files from LLM suggestions (scaffolding)
+- **Chat persistence** — sessions saved per-project, survive across Web IDE restarts
+- **Cancel** — abort long-running requests
+- **API key** — stored securely per-backend (not visible in settings)
 
-## What changed from the desktop extension
+## Installation
 
-The official extension runs in VS Code desktop (Node.js runtime). The GitLab Web IDE runs extensions in a **browser WebWorker**, so this port:
+Publish to your Open VSX registry (self-hosted or public):
 
-- Adds a `browser` entry point (the Web IDE only loads `browser`, never `main`).
-- Replaces the Node-only `ollama` npm package with a minimal, browser-native `fetch`-based client (`src/ollamaClient.ts`).
-- Replaces Node `Buffer`/`crypto` with `btoa` + the Web Crypto API.
-- Defaults to `http://localhost:11434` (standard Ollama), configurable via `ollama.endpoint` setting.
-- Can be published to **any Open VSX registry** (self-hosted or public).
-
-## Repository layout
-
+```bash
+npx ovsx publish extension/ollama-gitlab-web-ide-<version>.vsix \
+  --registryUrl https://your-registry.example.com --pat <token>
 ```
-extension/          # The web extension (TypeScript + esbuild)
-  src/
-    extension.ts    # activate() — registers chat participant, commands, and chat panel
-    chatPanel.ts    # Webview-based chat UI with file attachment support
-    ollamaClient.ts # Minimal browser Ollama HTTP client (no node deps)
-    convert.ts      # Message format conversion for Ollama API
-  package.json      # Web extension manifest (has "browser", not "main")
-  esbuild.js        # Bundler config
-  tsconfig.json
-README.md           # This file
-```
-
----
-
-## Prerequisites
-
-- A build host with **Node.js 20+** and npm
-- Ollama running and reachable from your browser (default: `http://localhost:11434`)
-- A GitLab Web IDE instance (self-hosted GitLab CE or gitlab.com)
-- An Open VSX registry to publish the extension (self-hosted or public open-vsx.org)
-
----
 
 ## Configuration
 
-The extension reads its Ollama server URL from the `ollama.endpoint` VS Code setting:
+### Basic settings
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `ollama.endpoint` | `http://localhost:11434` | Base URL for the Ollama server |
-| `ollama.headers` | `{}` | Additional HTTP headers to include with Ollama requests |
+| `ollama.endpoint` | `http://localhost:11434` | Base URL for your LLM server |
+| `ollama.apiFormat` | `"ollama"` | API format: `"ollama"` or `"openai"` |
+| `ollama.headers` | `{}` | Custom HTTP headers |
+| `ollama.backends` | `{}` | Named backends for quick switching |
 
-Users can override these via Web IDE Settings.
+### Examples
 
-### Web IDE user settings (Settings JSON)
-
-```jsonc
+**Ollama (default):**
+```json
 {
-  "ollama.endpoint": "http://my-ollama-server:11434",
-  "ollama.headers": {
-    // optional, e.g. if you put a token in front of Ollama:
-    // "Authorization": "Bearer <token>"
+  "ollama.endpoint": "http://localhost:11434",
+  "ollama.apiFormat": "ollama"
+}
+```
+
+**OpenAI API:**
+```json
+{
+  "ollama.endpoint": "https://api.openai.com/v1",
+  "ollama.apiFormat": "openai"
+}
+```
+Then run **Ollama: Set API Key** and enter your `sk-...` key.
+
+**llama.cpp:**
+```json
+{
+  "ollama.endpoint": "http://localhost:8080/v1",
+  "ollama.apiFormat": "openai"
+}
+```
+
+### Multi-backend (switch on the fly)
+
+Configure multiple backends and switch between them instantly:
+
+```json
+{
+  "ollama.backends": {
+    "Ollama Local": {
+      "endpoint": "http://localhost:11434",
+      "apiFormat": "ollama"
+    },
+    "OpenAI API": {
+      "endpoint": "https://api.openai.com/v1",
+      "apiFormat": "openai"
+    },
+    "llama.cpp": {
+      "endpoint": "http://localhost:8080/v1",
+      "apiFormat": "openai"
+    }
   }
 }
 ```
 
----
-
-## Build
-
-```bash
-cd extension
-npm install
-npm run package      # type-checks + bundles dist/web/extension.js + produces .vsix
-```
-
-The output file is `extension/ollama-gitlab-web-ide-<version>.vsix`.
-
----
-
-## Publish
-
-The extension can be published to any Open VSX registry (self-hosted or public [open-vsx.org](https://open-vsx.org)):
-
-```bash
-# Publish to the public Open VSX registry
-npx ovsx publish extension/ollama-gitlab-web-ide-<version>.vsix
-
-# Or publish to a self-hosted registry
-npx ovsx publish extension/ollama-gitlab-web-ide-<version>.vsix \
-  --registryUrl https://your-registry.example.com \
-  --pat <your-token>
-```
-
-For self-hosted GitLab, point the Web IDE's extension marketplace at your registry in **Admin Area → Settings → General → VS Code Extension Marketplace**.
-
----
-
-## Usage
-
-1. Open a project in the GitLab Web IDE.
-2. Command Palette (Ctrl+Shift+P) → **Ollama: Open Chat**.
-3. A chat panel opens — type a message and press **Ctrl+Enter** (or click **Send**).
-4. **Select a model:** click the **Model: …** button, or Command Palette → **Ollama: Select Model**.
-5. **Include file context:** Use the toolbar buttons below the messages:
-   - 📎 **Attach File** — pick any file from the workspace
-   - 📄 **Active Editor** — include the currently open file
-   - ✂️ **Selection** — include only the highlighted text
-6. Attached files appear as chips — remove them with the ✕ button. File contents are sent to Ollama as context with your message.
-
-> **Why a webview chat panel?** The official Ollama VS Code extension uses the `LanguageModelChatProvider` API to add models to the chat model picker. That API was **proposed** (not stable) until VS Code 1.120, and third-party extensions cannot use proposed APIs. The GitLab Web IDE is VS Code 1.94, which predates the stabilized API. This extension registers an `@ollama` chat participant (stable API since 1.90) for forks where the chat view works, but the **Ollama: Open Chat** webview panel is the reliable primary UI.
-
----
+Run **Ollama: Switch Backend** to pick from a QuickPick list. Each backend has its own API key (set via **Ollama: Set API Key** while the backend is active).
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| **Ollama: Open Chat** | Opens the chat panel (primary UI) |
-| **Ollama: Select Model** | Choose which Ollama model to use |
-| **Ollama: Refresh Models** | Re-query `/api/tags` for newly-pulled models |
-| **Ollama: Diagnose Models** | Print endpoint, version, and model list to the Ollama output channel |
+| **Ollama: Open Chat** | Open the chat panel |
+| **Ollama: Select Model** | Choose which model to use |
+| **Ollama: Refresh Models** | Re-query the model list |
+| **Ollama: Switch Backend** | Switch between configured backends |
+| **Ollama: Set API Key** | Set API key for the current backend (masked input) |
+| **Ollama: Diagnose Models** | Print diagnostics to the output channel |
 
----
+## Chat Panel Features
+
+### File Context
+
+Three toolbar buttons for including file content:
+
+- **[+] Attach File** — pick any file from the workspace
+- **[F] Active Editor** — include the currently open file
+- **[S] Selection** — include only the highlighted text
+
+Attached files appear as chips. File contents are sent to the LLM as context.
+
+### Apply Changes
+
+When the LLM suggests code changes with `// File: <path>` headers, each code block gets its own button:
+
+- **[Apply to path]** — opens a diff view to review and apply changes to an existing file
+- **[Create New File: path]** — creates a new file (with auto-mkdir) from LLM output
+
+For **Selection** attachments, the LLM's replacement is spliced into the full file at the selected line range (not a full-file replacement).
+
+### Session Persistence
+
+- Chats are saved per-project (each workspace has its own history)
+- Up to 50 sessions per project
+- Use the session dropdown to switch between saved chats
+- **[+] New** button starts a fresh session
+- Auto-saves after each exchange
 
 ## CORS Configuration
 
-If your Ollama server is on a different origin than the Web IDE, you need CORS configured. Two options:
+### Ollama
 
-### Option 1: Ollama environment variable
-```bash
-export OLLAMA_ORIGINS="*"
-```
-> ⚠️ Note: `OLLAMA_ORIGINS=*` has been reported to break streaming for some local models. If you experience timeouts, use Option 2 instead.
-
-### Option 2: Reverse proxy (recommended)
-Put a reverse proxy (Nginx, Caddy, etc.) in front of Ollama and add CORS headers there:
+Set `OLLAMA_ORIGINS` on the Ollama server, or use a reverse proxy:
 
 ```nginx
 add_header 'Access-Control-Allow-Origin' '*' always;
@@ -161,28 +147,54 @@ proxy_buffering off;
 proxy_read_timeout 300s;
 ```
 
-> ⚠️ Do **not** use `if ($request_method = 'OPTIONS')` blocks in Nginx — the `if` directive breaks `proxy_pass` for non-matching requests. The extension uses `Content-Type: text/plain` to avoid CORS preflight entirely, so OPTIONS handling isn't needed.
+Do NOT use `if ($request_method = 'OPTIONS')` blocks in Nginx (breaks `proxy_pass`).
 
----
+### OpenAI / llama.cpp
+
+OpenAI API supports CORS natively. For llama.cpp, start with `--cors '*'` or use a reverse proxy.
+
+## API Format Reference
+
+| Feature | Ollama | OpenAI |
+|---------|--------|--------|
+| Models list | `GET /api/tags` | `GET /models` |
+| Chat | `POST /api/chat` (NDJSON) | `POST /chat/completions` (SSE) |
+| Content-Type | `text/plain` (no preflight) | `application/json` |
+| Auth | Optional | `Authorization: Bearer <key>` |
+
+## Repository Layout
+
+```
+extension/
+  src/
+    extension.ts    # activate(), commands, chat participant, backend switching
+    chatPanel.ts    # Webview chat UI, file attachment, apply changes, sessions
+    ollamaClient.ts # HTTP client (Ollama + OpenAI format support)
+    convert.ts     # Message format conversion
+    markdown.ts     # Markdown-to-HTML renderer (host-side)
+  package.json      # Web extension manifest
+  esbuild.js        # Bundler config
+README.md
+```
+
+## Build
+
+```bash
+cd extension
+npm install
+npm run package
+```
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---------|-----|
-| No models found | Set `ollama.endpoint` in Settings to your Ollama URL |
-| "Failed to fetch" in chat | CORS issue — configure `OLLAMA_ORIGINS` or reverse proxy |
-| Local models timeout | `OLLAMA_ORIGINS=*` may break streaming — use reverse proxy CORS instead |
-| Extension not activated | Ensure v0.2.0+ installed; run **Ollama: Diagnose Models** |
-| "No active editor" | Open a file first, then click the Active Editor button |
-
----
-
-## Security notes
-
-- Allowing `OLLAMA_ORIGINS=*` means any website your browser visits can reach your Ollama instance. For a shared deployment, restrict origins or put an auth proxy in front of Ollama (pass the token via `ollama.headers`).
-
----
+| No models found | Run **Ollama: Diagnose Models**, check output channel |
+| 401 with OpenAI | Run **Ollama: Set API Key** and enter your API key |
+| "Failed to fetch" | CORS issue — configure server or reverse proxy |
+| Buttons don't work | Reload Web IDE after updating extension |
+| Local models timeout | `OLLAMA_ORIGINS=*` may break streaming — use reverse proxy |
 
 ## License
 
-MIT — see `extension/LICENSE`. The original Ollama extension is also MIT.
+MIT

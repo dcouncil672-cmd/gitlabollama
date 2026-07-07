@@ -1,9 +1,9 @@
 {
   "name": "ollama-gitlab-web-ide",
-  "displayName": "Ollama (GitLab Web IDE)",
-  "description": "Adds an @ollama chat participant to the GitLab Web IDE that talks to your Ollama server.",
+  "displayName": "Ollama / OpenAI Chat for GitLab Web IDE",
+  "description": "Chat with Ollama, llama.cpp, or any OpenAI-compatible LLM server from the GitLab Web IDE.",
   "publisher": "wolkie",
-  "version": "0.5.1",
+  "version": "0.7.1",
   "license": "MIT",
   "icon": "images/icon.png",
   "repository": {
@@ -22,7 +22,9 @@
     "onCommand:ollama.openChat",
     "onCommand:ollama.refreshModels",
     "onCommand:ollama.selectModel",
-    "onCommand:ollama.diagnoseModels"
+    "onCommand:ollama.diagnoseModels",
+    "onCommand:ollama.setApiKey",
+    "onCommand:ollama.switchBackend"
   ],
   "contributes": {
     "chatParticipants": [
@@ -53,6 +55,26 @@
             "default": {},
             "description": "Additional HTTP headers to include with Ollama requests.",
             "additionalProperties": { "type": "string" }
+          },
+          "ollama.apiFormat": {
+            "type": "string",
+            "enum": ["ollama", "openai"],
+            "default": "ollama",
+            "description": "API format to use. Use 'ollama' for Ollama servers, 'openai' for OpenAI-compatible servers like llama.cpp or the OpenAI API."
+          },
+          "ollama.backends": {
+            "type": "object",
+            "default": {},
+            "description": "Named backends for quick switching. Each key is a name, each value has: endpoint, apiFormat (ollama|openai), headers (optional). Example: {\"Ollama Local\": {\"endpoint\":\"http://localhost:11434\",\"apiFormat\":\"ollama\"},\"OpenAI\": {\"endpoint\":\"https://api.openai.com/v1\",\"apiFormat\":\"openai\"}}",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "endpoint": { "type": "string" },
+                "apiFormat": { "type": "string", "enum": ["ollama", "openai"] },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } }
+              },
+              "required": ["endpoint", "apiFormat"]
+            }
           }
         }
       }
@@ -73,6 +95,14 @@
       {
         "command": "ollama.diagnoseModels",
         "title": "Ollama: Diagnose Models"
+      },
+      {
+        "command": "ollama.setApiKey",
+        "title": "Ollama: Set API Key"
+      },
+      {
+        "command": "ollama.switchBackend",
+        "title": "Ollama: Switch Backend"
       }
     ]
   },
