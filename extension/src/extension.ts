@@ -20,10 +20,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     let cachedModels: OllamaModelTag[] = [];
     let selectedModel: string | undefined;
+    let modelsCacheTime = 0;
+    const MODELS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
     async function refreshModels(): Promise<OllamaModelTag[]> {
         const settings = vscode.workspace.getConfiguration('ollama');
-        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) || defaultOllamaURL;
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
         const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
         const client = new OllamaClient({ host: endpoint, headers, fetch });
         try {
@@ -35,6 +37,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 selectedModel = cachedModels[0].name;
             }
             output.appendLine(`Ollama: discovered ${cachedModels.length} model(s) from ${endpoint}.`);
+            modelsCacheTime = Date.now();
             return cachedModels;
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
@@ -43,16 +46,24 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         }
     }
 
-    void refreshModels();
+    void refreshModels().catch(e => output.appendLine(`Ollama: startup refresh failed: ${e instanceof Error ? e.message : String(e)}`));
+
+    // Helper to get models with cache TTL
+    async function getModels(): Promise<OllamaModelTag[]> {
+        if (cachedModels.length > 0 && Date.now() - modelsCacheTime < MODELS_CACHE_TTL) {
+            return cachedModels;
+        }
+        return refreshModels();
+    }
 
     const participant = vscode.chat.createChatParticipant('ollama', async (request, chatContext, stream, token) => {
         const settings = vscode.workspace.getConfiguration('ollama');
-        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) || defaultOllamaURL;
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
         const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
 
         let model = selectedModel;
-        if (!model) {
-            const models = await refreshModels();
+        if (!model || model.trim().length === 0) {
+            const models = await getModels();
             if (models.length === 0) {
                 stream.markdown(
                     `No Ollama models found at \`${endpoint}\`. Check that Ollama is running and CORS is configured. See the Ollama output channel for details.`,
@@ -65,7 +76,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const messages = await buildMessages(request, chatContext, output);
         const client = new OllamaClient({ host: endpoint, headers, fetch, signal: tokenToAbortSignal(token) });
 
-        stream.markdown(`*Talking to **${model}** on \`${endpoint}\`…*\n\n`);
+        stream.markdown(`*Talking to **${model}** on \`${endpoint}\`...*\n\n`);
         output.appendLine(`Ollama: sending chat request to ${model} at ${endpoint}.`);
 
         try {
@@ -85,7 +96,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             output.appendLine(`Ollama: chat request failed: ${msg}`);
-            stream.markdown(`\n\n⚠️ **Error:** ${msg}`);
+            stream.markdown(`\n\n[!] **Error:** ${msg}`);
             if (msg.includes('403') || msg.toLowerCase().includes('cors')) {
                 stream.markdown(
                     `\n\nThis looks like a CORS error. Check your reverse proxy or Ollama CORS settings.`,
@@ -121,17 +132,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
 
     const openChatCommand = vscode.commands.registerCommand('ollama.openChat', () => {
-        OllamaChatPanel.createOrShow(context.extensionUri, output, cachedModels, selectedModel);
+        OllamaChatPanel.createOrShow(context.extensionUri, context, output, cachedModels, selectedModel);
     });
 
     const diagnoseCommand = vscode.commands.registerCommand('ollama.diagnoseModels', async () => {
         output.show(true);
         output.appendLine('--- Diagnostics ---');
         const settings = vscode.workspace.getConfiguration('ollama');
-        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) || defaultOllamaURL;
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
         const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
         output.appendLine(`Configured endpoint: ${endpoint}`);
-        output.appendLine(`Headers: ${JSON.stringify(headers)}`);
+        // Mask sensitive headers to avoid leaking tokens in logs
+        const maskedHeaders: Record<string, string> = {};
+        const sensitiveKeys = ['authorization', 'x-api-key', 'token', 'cookie', 'set-cookie'];
+        for (const [key, value] of Object.entries(headers)) {
+            if (sensitiveKeys.some(s => key.toLowerCase().includes(s))) {
+                maskedHeaders[key] = value.length > 8 ? value.substring(0, 4) + '****' + value.substring(value.length - 4) : '****';
+            } else {
+                maskedHeaders[key] = value;
+            }
+        }
+        output.appendLine(`Headers: ${JSON.stringify(maskedHeaders)}`);
         output.appendLine(`Selected model: ${selectedModel ?? '(none)'}`);
 
         const client = new OllamaClient({ host: endpoint, headers, fetch });
@@ -170,23 +191,39 @@ async function buildMessages(
     output: vscode.OutputChannel,
 ): Promise<Array<{ role: 'user' | 'assistant' | 'system'; content: string }>> {
     const messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
+    const MAX_FILE_SIZE = 1_000_000; // 1MB limit per file
+    const MAX_TOTAL_CONTEXT = 5_000_000; // 5MB total context limit
 
     // Extract file references from chat variables and add them as context
     const fileContexts: string[] = [];
+    let totalContextSize = 0;
     if (request.variables) {
         for (const [key, value] of Object.entries(request.variables)) {
             if (value instanceof vscode.Uri) {
                 try {
+                    // Check file size before reading
+                    const stat = await vscode.workspace.fs.stat(value);
+                    if (stat.size > MAX_FILE_SIZE) {
+                        output.appendLine(`Ollama: skipping ${vscode.workspace.asRelativePath(value)} - file too large (${stat.size} bytes, max ${MAX_FILE_SIZE})`);
+                        continue;
+                    }
                     const bytes = await vscode.workspace.fs.readFile(value);
                     const content = new TextDecoder().decode(bytes);
                     const path = vscode.workspace.asRelativePath(value);
-                    fileContexts.push(`\n\`\`\`${getLanguageFromUri(value)}\n// File: ${path}\n${content}\n\`\`\``);
+                    const fileContext = `\n\`\`\`${getLanguageFromUri(value)}\n// File: ${path}\n${content}\n\`\`\``;
+                    fileContexts.push(fileContext);
+                    totalContextSize += content.length;
                     output.appendLine(`Ollama: included file context from ${path} (${content.length} bytes)`);
                 } catch (e) {
                     output.appendLine(`Ollama: failed to read file ${value}: ${e instanceof Error ? e.message : String(e)}`);
                 }
             }
         }
+    }
+
+    // Warn if total context is very large (rough estimate: ~4 chars per token)
+    if (totalContextSize > MAX_TOTAL_CONTEXT) {
+        output.appendLine(`Ollama: WARNING - total file context is ${(totalContextSize / 1000).toFixed(0)}KB, may exceed model context window`);
     }
 
     // Add file context as a system message if we have any files
@@ -256,6 +293,10 @@ function responseToText(response: unknown): string {
 function tokenToAbortSignal(token: vscode.CancellationToken): AbortSignal | undefined {
     if (!token) return undefined;
     const controller = new AbortController();
-    token.onCancellationRequested(() => controller.abort());
+    // Dispose the listener after aborting to prevent memory leak
+    const disposable = token.onCancellationRequested(() => {
+        controller.abort();
+        disposable.dispose();
+    });
     return controller.signal;
 }

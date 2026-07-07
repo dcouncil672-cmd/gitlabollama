@@ -103,12 +103,17 @@ export class OllamaClient {
     private readonly signal?: AbortSignal;
 
     constructor(opts: OllamaClientOptions) {
-        this.host = (opts.host || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+        // Auto-prepend http:// if no protocol specified
+        let host = opts.host || 'http://127.0.0.1:11434';
+        if (!host.includes('://')) {
+            host = 'http://' + host;
+        }
+        this.host = host.replace(/\/+$/, '');
         // Use text/plain instead of application/json so the POST is a CORS
         // "simple request" (no preflight OPTIONS). Ollama's Go server parses
         // the JSON body regardless of the Content-Type header, so this works.
         // Without this, the browser sends a preflight that some reverse proxies
-        // or Ollama versions mishandle in the WebWorker context → "Failed to fetch".
+        // or Ollama versions mishandle in the WebWorker context - "Failed to fetch".
         this.headers = { 'Content-Type': 'text/plain', ...(opts.headers ?? {}) };
         this.fetchImpl = opts.fetch ?? fetch.bind(globalThis);
         this.signal = opts.signal;
@@ -175,11 +180,15 @@ export class OllamaClient {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        const MAX_BUFFER = 10_000_000; // 10MB safety limit
         try {
             for (;;) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 buffer += decoder.decode(value, { stream: true });
+                if (buffer.length > MAX_BUFFER) {
+                    throw new Error('Ollama stream buffer exceeded 10MB limit');
+                }
                 let idx: number;
                 // Ollama streams one JSON object per line.
                 while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -218,7 +227,18 @@ export class OllamaClient {
         try {
             const json = JSON.parse(body);
             if (typeof json?.error === 'string') message = json.error;
-            if (typeof json?.signin_url === 'string') signinURL = json.signin_url;
+            if (typeof json?.signin_url === 'string') {
+                // Only accept signin URLs from the same host to prevent phishing
+                try {
+                    const signinUrl = new URL(json.signin_url);
+                    const hostUrl = new URL(this.host);
+                    if (signinUrl.origin === hostUrl.origin) {
+                        signinURL = json.signin_url;
+                    }
+                } catch {
+                    // Invalid URL, ignore
+                }
+            }
         } catch {
             if (body.length > 0) message = `${message}: ${body}`;
         }
@@ -241,9 +261,6 @@ export function randomUUID(): string {
         const h = Array.from(b, (x) => x.toString(16).padStart(2, '0'));
         return `${h.slice(0, 4).join('')}-${h.slice(4, 6).join('')}-${h.slice(6, 8).join('')}-${h.slice(8, 10).join('')}-${h.slice(10, 16).join('')}`;
     }
-    return `xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`.replace(/[xy]/g, (ch) => {
-        const r = (Math.random() * 16) | 0;
-        const v = ch === 'x' ? r : (r & 0x3) | 0x8;
-        return v.toString(16);
-    });
+    // No crypto available - return a fixed placeholder (not used for security)
+    return '00000000-0000-4000-8000-000000000000';
 }

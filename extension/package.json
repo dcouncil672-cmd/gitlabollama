@@ -3,7 +3,7 @@
   "displayName": "Ollama (GitLab Web IDE)",
   "description": "Adds an @ollama chat participant to the GitLab Web IDE that talks to your Ollama server.",
   "publisher": "wolkie",
-  "version": "0.3.7",
+  "version": "0.5.1",
   "license": "MIT",
   "icon": "images/icon.png",
   "repository": {

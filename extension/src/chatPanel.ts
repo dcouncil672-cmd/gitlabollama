@@ -18,16 +18,19 @@ export class OllamaChatPanel {
 
     private readonly panel: vscode.WebviewPanel;
     private readonly extensionUri: vscode.Uri;
+    private readonly context: vscode.ExtensionContext;
     private readonly output: vscode.OutputChannel;
     private models: OllamaModelTag[] = [];
     private selectedModel: string | undefined;
     private history: SimpleMessage[] = [];
     private lastActiveEditor: vscode.TextEditor | undefined;
     private contentProviderRegistered = false;
+    private currentAbortController: AbortController | undefined;
     private disposables: vscode.Disposable[] = [];
 
     public static createOrShow(
         extensionUri: vscode.Uri,
+        context: vscode.ExtensionContext,
         output: vscode.OutputChannel,
         models: OllamaModelTag[],
         selectedModel: string | undefined,
@@ -45,19 +48,21 @@ export class OllamaChatPanel {
                 retainContextWhenHidden: true,
             },
         );
-        OllamaChatPanel.instance = new OllamaChatPanel(panel, extensionUri, output, models, selectedModel);
+        OllamaChatPanel.instance = new OllamaChatPanel(panel, extensionUri, context, output, models, selectedModel);
         return OllamaChatPanel.instance;
     }
 
     private constructor(
         panel: vscode.WebviewPanel,
         extensionUri: vscode.Uri,
+        context: vscode.ExtensionContext,
         output: vscode.OutputChannel,
         models: OllamaModelTag[],
         selectedModel: string | undefined,
     ) {
         this.panel = panel;
         this.extensionUri = extensionUri;
+        this.context = context;
         this.output = output;
         this.models = models;
         this.selectedModel = selectedModel;
@@ -80,6 +85,7 @@ export class OllamaChatPanel {
                     await this.handleSend(msg.text as string, (msg.files as Array<{ name: string; content: string }>) ?? []);
                 } else if (msg.type === 'clear') {
                     this.history = [];
+                    this.saveCurrentSession();
                     this.postMessage({ type: 'cleared' });
                 } else if (msg.type === 'selectModel') {
                     await this.handleSelectModel();
@@ -91,6 +97,18 @@ export class OllamaChatPanel {
                     await this.handleAttachSelection();
                 } else if (msg.type === 'applyChanges') {
                     await this.handleApplyChanges(msg.files as Array<{ name: string; content: string }>, msg.response as string);
+                } else if (msg.type === 'applySingleChange') {
+                    await this.handleApplySingleChange(msg.codeBlock as { fileName: string; newContent: string; isNew: boolean }, msg.files as Array<{ name: string; path?: string; content: string; fullFileContent?: string; selectionStart?: number; selectionEnd?: number }>);
+                } else if (msg.type === 'cancel') {
+                    this.handleCancel();
+                } else if (msg.type === 'newSession') {
+                    await this.handleNewSession();
+                } else if (msg.type === 'loadSession') {
+                    await this.handleLoadSession(msg.sessionId as string);
+                } else if (msg.type === 'deleteSession') {
+                    await this.handleDeleteSession(msg.sessionId as string);
+                } else if (msg.type === 'ready') {
+                    await this.handleWebviewReady();
                 }
             },
             null,
@@ -157,6 +175,13 @@ export class OllamaChatPanel {
                 `// code here...`,
                 '```',
             );
+            // Add instruction for creating new files (scaffolding)
+            promptParts.push(
+                `If the user asks you to create new files, scaffold a project, or generate new code that doesn't exist yet,`,
+                `output each new file in its own code block with // File: <full-relative-path> as the header.`,
+                `Use the full relative path from the workspace root (e.g. // File: src/components/Button.tsx).`,
+                `Each new file will be created automatically when the user clicks "Create New File".`,
+            );
             const systemPrompt = promptParts.join('\n');
             // Check if history already has a system message, replace it; otherwise prepend
             const existingSystemIdx = this.history.findIndex((m) => m.role === 'system');
@@ -166,6 +191,22 @@ export class OllamaChatPanel {
                 this.history.unshift({ role: 'system', content: systemPrompt });
             }
             this.output.appendLine(`Ollama webview chat: including ${files.length} file(s) as context.`);
+        } else {
+            // No files attached - add a system prompt for scaffolding support
+            const systemPrompt = [
+                `You are an AI coding assistant in a VS Code web IDE.`,
+                `If the user asks you to create new files, scaffold a project, or generate new code,`,
+                `output each new file in its own code block with // File: <full-relative-path> as the header.`,
+                `Use the full relative path from the workspace root (e.g. // File: src/components/Button.tsx).`,
+                `Each new file will be created automatically when the user clicks the "Create New File" button.`,
+                `When modifying existing files is requested, always include // File: <path> header in the code block.`,
+            ].join('\n');
+            const existingSystemIdx = this.history.findIndex((m) => m.role === 'system');
+            if (existingSystemIdx >= 0) {
+                this.history[existingSystemIdx] = { role: 'system', content: systemPrompt };
+            } else {
+                this.history.unshift({ role: 'system', content: systemPrompt });
+            }
         }
 
         this.history.push({ role: 'user', content: userContent });
@@ -173,7 +214,7 @@ export class OllamaChatPanel {
         this.postMessage({ type: 'userMessage', text, files: files.map((f) => f.name) });
 
         const settings = vscode.workspace.getConfiguration('ollama');
-        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) || defaultOllamaURL;
+        const endpoint = settings.get<string>('endpoint', defaultOllamaURL) ?? defaultOllamaURL;
         const headers = settings.get<Record<string, string>>('headers', {}) ?? {};
 
         if (!this.selectedModel) {
@@ -187,7 +228,9 @@ export class OllamaChatPanel {
         this.postMessage({ type: 'streamStart', model: this.selectedModel });
         this.output.appendLine(`Ollama webview chat: sending to ${this.selectedModel} at ${endpoint}.`);
 
-        const client = new OllamaClient({ host: endpoint, headers, fetch });
+        // Set up abort controller for cancellation
+        this.currentAbortController = new AbortController();
+        const client = new OllamaClient({ host: endpoint, headers, fetch, signal: this.currentAbortController.signal });
         try {
             const stream = client.chat({
                 model: this.selectedModel,
@@ -203,12 +246,20 @@ export class OllamaChatPanel {
                 }
             }
             this.history.push({ role: 'assistant', content: full });
-            // Check if the response contains code blocks that could be applied to files
-            const canApply = files.length > 0 && this.responseHasCodeBlocks(full);
+            // Extract per-code-block changes and send to webview
+            const codeBlocks = this.extractCodeBlocks(full, files);
+            const canApply = codeBlocks.length > 0;
             // Send rendered markdown HTML to the webview for final display
             // Include the raw response and attached files so the webview can offer "Apply Changes"
-            this.postMessage({ type: 'streamEnd', html: renderMarkdown(full), rawResponse: full, files: files, canApply });
+            this.postMessage({ type: 'streamEnd', html: renderMarkdown(full), rawResponse: full, files: files, canApply, codeBlocks });
+            this.saveCurrentSession();
         } catch (streamError) {
+            // If user cancelled, don't retry
+            if (streamError instanceof Error && streamError.name === 'AbortError') {
+                this.currentAbortController = undefined;
+                this.postMessage({ type: 'streamEnd' });
+                return;
+            }
             // Streaming may fail in some WebWorker/CSP environments even when a
             // simple request works. Retry once with stream:false (single JSON
             // response, no ReadableStream needed).
@@ -226,8 +277,10 @@ export class OllamaChatPanel {
                     if (c) { full += c; this.postMessage({ type: 'streamChunk', text: c }); }
                 }
                 this.history.push({ role: 'assistant', content: full });
-                const canApply = files.length > 0 && this.responseHasCodeBlocks(full);
-                this.postMessage({ type: 'streamEnd', html: renderMarkdown(full), rawResponse: full, files: files, canApply });
+                const codeBlocks = this.extractCodeBlocks(full, files);
+                const canApply = codeBlocks.length > 0;
+                this.postMessage({ type: 'streamEnd', html: renderMarkdown(full), rawResponse: full, files: files, canApply, codeBlocks });
+                this.saveCurrentSession();
             } catch (error) {
                 const msg = error instanceof Error ? error.message : String(error);
                 this.output.appendLine(`Ollama webview chat error: ${msg}`);
@@ -235,18 +288,212 @@ export class OllamaChatPanel {
                 this.postMessage({ type: 'streamEnd' });
             }
         }
+        this.currentAbortController = undefined;
     }
 
-    private responseHasCodeBlocks(response: string): boolean {
-        // Check for code blocks with // File: headers
+    private extractCodeBlocks(response: string, files: Array<{ name: string; path?: string; content: string }>): Array<{ fileName: string; newContent: string; isNew: boolean }> {
+        const results: { fileName: string; newContent: string; isNew: boolean }[] = [];
+        // Preprocess: normalize "// File: <path>" headers that appear OUTSIDE code fences
+        // (on the line before ```) to be INSIDE the fence.
+        // Some LLMs (e.g. qwen3-coder) put the header outside, others inside.
+        const normalized = response.replace(/(\/\/\s*(?:File|file|FILE):\s*[^\n]+)\n(```)/g, '$2\n$1\n');
+        // Match code blocks with // File: headers (inside fence, after normalization)
         const codeBlockRe = /```(?:\w+)?\s*\n\/\/\s*(?:File|file|FILE):\s*(.+?)\n([\s\S]*?)```/g;
-        if (codeBlockRe.test(response)) return true;
-        // Fallback: single code block (for single-file case)
-        const simpleBlockRe = /```(?:\w+)?\s*\n([\s\S]*?)```/g;
-        let count = 0;
-        let m;
-        while ((m = simpleBlockRe.exec(response)) !== null) { count++; }
-        return count >= 1;
+        let match;
+        while ((match = codeBlockRe.exec(normalized)) !== null) {
+            let fileName = match[1].trim();
+            fileName = fileName.replace(/\s*\(selected lines.*\)\s*$/, '').trim();
+            const newContent = match[2].trimEnd();
+            results.push({ fileName, newContent, isNew: false });
+        }
+        if (results.length === 0) {
+            // Fallback: single code block + single file
+            const simpleBlockRe = /```(?:\w+)?\s*\n([\s\S]*?)```/g;
+            const simpleMatches: string[] = [];
+            let sm;
+            while ((sm = simpleBlockRe.exec(normalized)) !== null) {
+                simpleMatches.push(sm[1].trimEnd());
+            }
+            if (simpleMatches.length === 1 && files.length === 1) {
+                results.push({ fileName: files[0].path || files[0].name, newContent: simpleMatches[0], isNew: false });
+            }
+        }
+        // Check if any code blocks reference files not in the attached list (new files to create)
+        if (files.length > 0) {
+            for (const r of results) {
+                const isAttached = files.some(f => {
+                    const fp = f.path || f.name;
+                    if (fp === r.fileName || fp.endsWith(r.fileName) || r.fileName.endsWith(fp)) return true;
+                    const fileBase = fp.split('/').pop() || fp;
+                    const nameBase = r.fileName.split('/').pop() || r.fileName;
+                    return fileBase === nameBase;
+                });
+                r.isNew = !isAttached;
+            }
+        } else {
+            // No files attached - all code blocks with // File: headers are new files
+            for (const r of results) {
+                r.isNew = true;
+            }
+        }
+        return results;
+    }
+
+    private handleCancel(): void {
+        if (this.currentAbortController) {
+            this.currentAbortController.abort();
+            this.currentAbortController = undefined;
+            this.output.appendLine('Ollama webview chat: request cancelled by user.');
+        }
+    }
+
+    // --- Session persistence ---
+
+    private getProjectKey(): string {
+        // Namespace session storage by workspace folder path so each project
+        // has its own chat history. Fall back to 'default' if no workspace.
+        const folders = vscode.workspace.workspaceFolders;
+        if (folders && folders.length > 0) {
+            // Use the first workspace folder's path, sanitized for use as a key
+            const path = folders[0].uri.path.replace(/[^a-zA-Z0-9]/g, '_');
+            return 'ollama.' + path;
+        }
+        return 'ollama.default';
+    }
+
+    private getSessionsKey(): string {
+        return this.getProjectKey() + '.chatSessions';
+    }
+
+    private getCurrentSessionKey(): string {
+        return this.getProjectKey() + '.currentSessionId';
+    }
+
+    private getSessions(): Array<{ id: string; title: string; timestamp: number; history: SimpleMessage[]; model?: string }> {
+        return this.context.globalState.get(this.getSessionsKey(), []) ?? [];
+    }
+
+    private async saveSessions(sessions: Array<{ id: string; title: string; timestamp: number; history: SimpleMessage[]; model?: string }>): Promise<void> {
+        await this.context.globalState.update(this.getSessionsKey(), sessions);
+    }
+
+    private getCurrentSessionId(): string | undefined {
+        return this.context.globalState.get(this.getCurrentSessionKey(), undefined);
+    }
+
+    private async setCurrentSessionId(id: string | undefined): Promise<void> {
+        await this.context.globalState.update(this.getCurrentSessionKey(), id);
+    }
+
+    private saveCurrentSession(): void {
+        if (this.history.length === 0) return;
+        const sessions = this.getSessions();
+        let currentId = this.getCurrentSessionId();
+        // Generate a session title from the first user message
+        const firstUserMsg = this.history.find(m => m.role === 'user');
+        const title = firstUserMsg
+            ? firstUserMsg.content.substring(0, 60).split('\n')[0].trim() || 'New Chat'
+            : 'New Chat';
+        if (currentId) {
+            // Update existing session
+            const idx = sessions.findIndex(s => s.id === currentId);
+            if (idx >= 0) {
+                sessions[idx] = { id: currentId, title, timestamp: Date.now(), history: this.history, model: this.selectedModel };
+            } else {
+                sessions.push({ id: currentId, title, timestamp: Date.now(), history: this.history, model: this.selectedModel });
+            }
+        } else {
+            // Create new session
+            currentId = `session-${Date.now()}`;
+            sessions.push({ id: currentId, title, timestamp: Date.now(), history: this.history, model: this.selectedModel });
+            void this.setCurrentSessionId(currentId);
+        }
+        // Keep only the last 50 sessions
+        sessions.sort((a, b) => b.timestamp - a.timestamp);
+        const trimmed = sessions.slice(0, 50);
+        void this.saveSessions(trimmed);
+        this.sendSessionList();
+    }
+
+    private sendSessionList(): void {
+        const sessions = this.getSessions();
+        const currentId = this.getCurrentSessionId();
+        const sessionList = sessions.map(s => ({
+            id: s.id,
+            title: s.title,
+            timestamp: s.timestamp,
+            isActive: s.id === currentId,
+        }));
+        this.postMessage({ type: 'sessionList', sessions: sessionList });
+    }
+
+    private async handleWebviewReady(): Promise<void> {
+        // Send the list of saved sessions and load the most recent one
+        const sessions = this.getSessions();
+        if (sessions.length > 0) {
+            // Load the most recent session
+            sessions.sort((a, b) => b.timestamp - a.timestamp);
+            const latest = sessions[0];
+            await this.setCurrentSessionId(latest.id);
+            this.history = [...latest.history];
+            if (latest.model) this.selectedModel = latest.model;
+            // Send history to webview with pre-rendered HTML for assistant messages
+            const historyWithHtml = this.history.map(m => ({
+                ...m,
+                html: m.role === 'assistant' ? renderMarkdown(m.content) : undefined,
+            }));
+            this.postMessage({ type: 'loadHistory', history: historyWithHtml, model: this.selectedModel });
+        }
+        this.sendSessionList();
+        // Send models if available
+        if (this.models.length > 0) {
+            this.postMessage({ type: 'models', models: this.models.map((m) => m.name), selected: this.selectedModel });
+        }
+    }
+
+    private async handleNewSession(): Promise<void> {
+        // Save current session if it has history
+        this.saveCurrentSession();
+        // Start a new session
+        this.history = [];
+        await this.setCurrentSessionId(undefined);
+        this.postMessage({ type: 'cleared' });
+        this.sendSessionList();
+    }
+
+    private async handleLoadSession(sessionId: string): Promise<void> {
+        // Save current session first
+        this.saveCurrentSession();
+        // Load the requested session
+        const sessions = this.getSessions();
+        const session = sessions.find(s => s.id === sessionId);
+        if (!session) {
+            vscode.window.showWarningMessage('Ollama: Chat session not found.');
+            return;
+        }
+        this.history = [...session.history];
+        if (session.model) this.selectedModel = session.model;
+        await this.setCurrentSessionId(sessionId);
+        // Send history with pre-rendered HTML for assistant messages
+        const historyWithHtml = this.history.map(m => ({
+            ...m,
+            html: m.role === 'assistant' ? renderMarkdown(m.content) : undefined,
+        }));
+        this.postMessage({ type: 'loadHistory', history: historyWithHtml, model: this.selectedModel });
+        this.sendSessionList();
+    }
+
+    private async handleDeleteSession(sessionId: string): Promise<void> {
+        const sessions = this.getSessions();
+        const filtered = sessions.filter(s => s.id !== sessionId);
+        await this.saveSessions(filtered);
+        // If we deleted the current session, clear the view
+        if (this.getCurrentSessionId() === sessionId) {
+            this.history = [];
+            await this.setCurrentSessionId(undefined);
+            this.postMessage({ type: 'cleared' });
+        }
+        this.sendSessionList();
     }
 
     private async handleAttachFile(): Promise<void> {
@@ -308,9 +555,9 @@ export class OllamaChatPanel {
 
     private async handleAttachActiveEditor(): Promise<void> {
         // When the webview panel has focus, activeTextEditor becomes undefined.
-        // Fall back to the last known active editor.
+        // Fall back to the last known active editor, but validate it's still open.
         const editor = vscode.window.activeTextEditor ?? this.lastActiveEditor;
-        if (!editor) {
+        if (!editor || editor.document.isClosed) {
             vscode.window.showInformationMessage('Ollama: No active editor open. Open a file first, then try again.');
             return;
         }
@@ -318,9 +565,9 @@ export class OllamaChatPanel {
     }
 
     private async handleAttachSelection(): Promise<void> {
-        // Same fallback as handleAttachActiveEditor.
+        // Same fallback as handleAttachActiveEditor, with validation.
         const editor = vscode.window.activeTextEditor ?? this.lastActiveEditor;
-        if (!editor || editor.selection.isEmpty) {
+        if (!editor || editor.document.isClosed || editor.selection.isEmpty) {
             vscode.window.showInformationMessage('Ollama: No text selected in the active editor.');
             return;
         }
@@ -345,6 +592,12 @@ export class OllamaChatPanel {
         if (contentOverride !== undefined) {
             content = contentOverride;
         } else {
+            // Check file size before reading (max 1MB)
+            const stat = await vscode.workspace.fs.stat(uri);
+            if (stat.size > 1_000_000) {
+                vscode.window.showWarningMessage(`Ollama: File ${vscode.workspace.asRelativePath(uri)} is too large (${(stat.size / 1000).toFixed(0)}KB). Max 1MB.`);
+                return;
+            }
             const bytes = await vscode.workspace.fs.readFile(uri);
             content = new TextDecoder().decode(bytes);
         }
@@ -358,12 +611,15 @@ export class OllamaChatPanel {
             return;
         }
 
+        // Normalize: merge outside-fence // File: headers into code blocks
+        const normalizedResponse = response.replace(/(\/\/\s*(?:File|file|FILE):\s*[^\n]+)\n(```)/g, '$2\n$1\n');
+
         // Extract code blocks from the LLM response
         // Matches ```\n// File: path\n...code...\n``` or ```lang\n// File: path\n...```
         const codeBlockRe = /```(?:\w+)?\s*\n\/\/\s*(?:File|file|FILE):\s*(.+?)\n([\s\S]*?)```/g;
         const matches: { fileName: string; newContent: string }[] = [];
         let match;
-        while ((match = codeBlockRe.exec(response)) !== null) {
+        while ((match = codeBlockRe.exec(normalizedResponse)) !== null) {
             // Strip any "(selected lines X-Y)" suffix the LLM may have included
             let fileName = match[1].trim();
             fileName = fileName.replace(/\s*\(selected lines.*\)\s*$/, '').trim();
@@ -377,7 +633,7 @@ export class OllamaChatPanel {
             const simpleBlockRe = /```(?:\w+)?\s*\n([\s\S]*?)```/g;
             const simpleMatches: string[] = [];
             let sm;
-            while ((sm = simpleBlockRe.exec(response)) !== null) {
+            while ((sm = simpleBlockRe.exec(normalizedResponse)) !== null) {
                 simpleMatches.push(sm[1].trimEnd());
             }
             if (simpleMatches.length === 1 && files.length === 1) {
@@ -408,6 +664,13 @@ export class OllamaChatPanel {
             // Determine the clean file path to search for in the workspace
             // Prefer the attached file's path; fall back to the LLM's fileName
             const cleanPath = attachedFile?.path || fileName;
+
+            // Security: reject path traversal attempts (LLM could output ../../etc/passwd)
+            if (cleanPath.includes('..') || cleanPath.startsWith('/') || cleanPath.startsWith('\\')) {
+                this.output.appendLine(`Ollama: SECURITY - rejected path traversal attempt: "${cleanPath}"`);
+                vscode.window.showWarningMessage(`Ollama: Rejected file path "${cleanPath}" for security reasons.`);
+                continue;
+            }
 
             // Find the file URI in the workspace
             const wsFolders = vscode.workspace.workspaceFolders;
@@ -484,6 +747,110 @@ export class OllamaChatPanel {
         vscode.window.showInformationMessage(`Ollama: Opened ${matches.length} diff view(s). Apply changes in the diff editor if you're happy with them.`);
     }
 
+    private async handleApplySingleChange(codeBlock: { fileName: string; newContent: string; isNew: boolean }, files: Array<{ name: string; path?: string; content: string; fullFileContent?: string; selectionStart?: number; selectionEnd?: number }>): Promise<void> {
+        const { fileName, newContent, isNew } = codeBlock;
+        const wsFolders = vscode.workspace.workspaceFolders;
+        if (!wsFolders) {
+            vscode.window.showWarningMessage('Ollama: No workspace folder open.');
+            return;
+        }
+
+        // Security: reject path traversal
+        if (fileName.includes('..') || fileName.startsWith('/') || fileName.startsWith('\\')) {
+            vscode.window.showWarningMessage(`Ollama: Rejected file path "${fileName}" for security reasons.`);
+            return;
+        }
+
+        if (isNew) {
+            // Create a new file
+            const folder = wsFolders[0];
+            const fileUri = vscode.Uri.joinPath(folder.uri, fileName);
+
+            // Check if file already exists
+            let exists = false;
+            try { await vscode.workspace.fs.stat(fileUri); exists = true; } catch { /* doesn't exist */ }
+            if (exists) {
+                const overwrite = await vscode.window.showWarningMessage(
+                    `Ollama: File "${fileName}" already exists. Overwrite?`,
+                    { modal: true }, 'Overwrite', 'Cancel'
+                );
+                if (overwrite !== 'Overwrite') return;
+            }
+
+            // Create parent directories if needed
+            const dirPath = fileName.includes('/') ? fileName.substring(0, fileName.lastIndexOf('/')) : '';
+            if (dirPath) {
+                const dirUri = vscode.Uri.joinPath(folder.uri, dirPath);
+                try {
+                    await vscode.workspace.fs.createDirectory(dirUri);
+                } catch (e) {
+                    this.output.appendLine(`Ollama: failed to create directory ${dirPath}: ${e instanceof Error ? e.message : String(e)}`);
+                }
+            }
+
+            // Write the new file
+            await vscode.workspace.fs.writeFile(fileUri, new TextEncoder().encode(newContent));
+            this.output.appendLine(`Ollama: created new file ${fileName} (${newContent.length} bytes).`);
+
+            // Open the new file in the editor
+            const doc = await vscode.workspace.openTextDocument(fileUri);
+            await vscode.window.showTextDocument(doc);
+            vscode.window.showInformationMessage(`Ollama: Created ${fileName}.`);
+        } else {
+            // Modify an existing file - find matching attached file
+            const attachedFile = files.find(f => {
+                const fp = f.path || f.name;
+                if (fp === fileName || fp.endsWith(fileName) || fileName.endsWith(fp)) return true;
+                const fileBase = fp.split('/').pop() || fp;
+                const nameBase = fileName.split('/').pop() || fileName;
+                return fileBase === nameBase;
+            });
+
+            const cleanPath = attachedFile?.path || fileName;
+
+            // Find file URI
+            let fileUri: vscode.Uri | undefined;
+            for (const folder of wsFolders) {
+                const uri = vscode.Uri.joinPath(folder.uri, cleanPath);
+                try { await vscode.workspace.fs.stat(uri); fileUri = uri; break; } catch { /* not found */ }
+            }
+            if (!fileUri) {
+                const basename = cleanPath.split('/').pop() || cleanPath;
+                for (const folder of wsFolders) {
+                    fileUri = await this.findFileByName(folder.uri, basename);
+                    if (fileUri) break;
+                }
+            }
+            if (!fileUri) {
+                vscode.window.showWarningMessage(`Ollama: Could not find file "${cleanPath}" in the workspace.`);
+                return;
+            }
+
+            // Build modified content
+            let modifiedContent: string;
+            if (attachedFile && attachedFile.selectionStart !== undefined && attachedFile.selectionEnd !== undefined && attachedFile.fullFileContent !== undefined) {
+                const fileLines = attachedFile.fullFileContent.split('\n');
+                const newLines = newContent.split('\n');
+                fileLines.splice(attachedFile.selectionStart, attachedFile.selectionEnd - attachedFile.selectionStart + 1, ...newLines);
+                modifiedContent = fileLines.join('\n');
+            } else {
+                modifiedContent = newContent;
+            }
+
+            // Show diff view
+            const modifiedUri = fileUri.with({ scheme: 'ollama-modified', query: encodeURIComponent(modifiedContent) });
+            if (!this.contentProviderRegistered) {
+                this.contentProviderRegistered = true;
+                this.disposables.push(
+                    vscode.workspace.registerTextDocumentContentProvider('ollama-modified', {
+                        provideTextDocumentContent: (uri: vscode.Uri) => decodeURIComponent(uri.query),
+                    }),
+                );
+            }
+            await vscode.commands.executeCommand('vscode.diff', fileUri, modifiedUri, `Ollama: ${cleanPath} (Review Changes)`);
+        }
+    }
+
     private async findFileByName(dirUri: vscode.Uri, name: string, depth = 0): Promise<vscode.Uri | undefined> {
         if (depth > 5) return undefined;
         const ignored = new Set(['node_modules', '.git', 'dist', '.vscode', 'out', 'build', '__pycache__']);
@@ -555,6 +922,15 @@ export class OllamaChatPanel {
   #modelBtn {
     background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff);
     border: none; padding: 4px 10px; border-radius: 2px; cursor: pointer; font-size: 12px;
+  }
+  #newChatBtn {
+    background: var(--vscode-button-secondaryBackground, #3a3d41); color: var(--vscode-button-secondaryForeground, #fff);
+    border: none; padding: 4px 10px; border-radius: 2px; cursor: pointer; font-size: 12px;
+  }
+  #sessionSelect {
+    background: var(--vscode-input-background, inherit); color: var(--vscode-input-foreground, inherit);
+    border: 1px solid var(--vscode-input-border, #3c3c3c); border-radius: 2px; padding: 3px 6px;
+    font-size: 12px; max-width: 180px;
   }
   #clearBtn {
     background: var(--vscode-button-secondaryBackground, #3a3d41); color: var(--vscode-button-secondaryForeground, #fff);
@@ -634,6 +1010,8 @@ export class OllamaChatPanel {
 </head>
 <body>
   <div id="header">
+    <button id="newChatBtn" title="Start a new chat session">[+] New</button>
+    <select id="sessionSelect" title="Load a previous chat session"><option value="">No saved sessions</option></select>
     <button id="modelBtn" title="Select model">Model: loading...</button>
     <button id="clearBtn" title="Clear conversation">Clear</button>
   </div>
@@ -647,14 +1025,18 @@ export class OllamaChatPanel {
   <div id="inputbar">
     <textarea id="input" placeholder="Message Ollama...  (Ctrl+Enter to send)"></textarea>
     <button id="send">Send</button>
+    <button id="cancelBtn" style="display:none;background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#fff);border:none;padding:8px 12px;border-radius:4px;cursor:pointer;font-size:13px;">Cancel</button>
   </div>
 <script>
   const vscode = acquireVsCodeApi();
   const messagesEl = document.getElementById('messages');
   const inputEl = document.getElementById('input');
   const sendBtn = document.getElementById('send');
+  const cancelBtn = document.getElementById('cancelBtn');
   const modelBtn = document.getElementById('modelBtn');
   const clearBtn = document.getElementById('clearBtn');
+  const newChatBtn = document.getElementById('newChatBtn');
+  const sessionSelect = document.getElementById('sessionSelect');
   let currentAssistantEl = null;
   let currentRawText = '';
   let streaming = false;
@@ -663,6 +1045,8 @@ export class OllamaChatPanel {
   function setStreaming(on) {
     streaming = on;
     sendBtn.disabled = on;
+    sendBtn.style.display = on ? 'none' : '';
+    cancelBtn.style.display = on ? '' : 'none';
     if (on) sendBtn.textContent = '...'; else sendBtn.textContent = 'Send';
   }
 
@@ -752,18 +1136,37 @@ export class OllamaChatPanel {
         if (msg.html) {
           currentAssistantEl.querySelector('.body').innerHTML = msg.html;
         }
-        // Show "Apply Changes" button only if the host detected code blocks
-        if (msg.canApply && msg.files && msg.files.length > 0 && msg.rawResponse) {
-          var applyBar = document.createElement('div');
-          applyBar.style.cssText = 'margin-top:6px;';
-          var applyBtn = document.createElement('button');
-          applyBtn.textContent = '[Apply Changes to Files]';
-          applyBtn.style.cssText = 'background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border:none;padding:4px 12px;border-radius:3px;cursor:pointer;font-size:12px;';
-          applyBtn.addEventListener('click', () => {
-            vscode.postMessage({ type: 'applyChanges', files: msg.files, response: msg.rawResponse });
+        // Add per-code-block "Apply" buttons
+        if (msg.canApply && msg.codeBlocks && msg.codeBlocks.length > 0) {
+          // Find all <pre> blocks with data-file attributes in the rendered HTML
+          var preBlocks = currentAssistantEl.querySelectorAll('.body pre[data-file]');
+          msg.codeBlocks.forEach(function(cb, i) {
+            // Match by data-file attribute (the fileName from the code block)
+            var targetPre = null;
+            for (var j = 0; j < preBlocks.length; j++) {
+              if (preBlocks[j].getAttribute('data-file') === cb.fileName) {
+                targetPre = preBlocks[j];
+                break;
+              }
+            }
+            // Fallback: match by index if data-file matching failed
+            if (!targetPre && preBlocks[i]) {
+              targetPre = preBlocks[i];
+            }
+            if (targetPre) {
+              var btnContainer = document.createElement('div');
+              btnContainer.style.cssText = 'margin-top:4px;margin-bottom:8px;';
+              var btn = document.createElement('button');
+              var btnLabel = cb.isNew ? '[Create New File: ' + cb.fileName + ']' : '[Apply to ' + cb.fileName + ']';
+              btn.textContent = btnLabel;
+              btn.style.cssText = 'background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);border:none;padding:3px 10px;border-radius:3px;cursor:pointer;font-size:11px;';
+              btn.addEventListener('click', function() {
+                vscode.postMessage({ type: 'applySingleChange', codeBlock: cb, files: msg.files });
+              });
+              btnContainer.appendChild(btn);
+              targetPre.parentNode.insertBefore(btnContainer, targetPre.nextSibling);
+            }
           });
-          applyBar.appendChild(applyBtn);
-          currentAssistantEl.appendChild(applyBar);
         }
       }
       currentRawText = '';
@@ -776,6 +1179,53 @@ export class OllamaChatPanel {
       messagesEl.innerHTML = '';
       attachedFiles = [];
       renderFileChips();
+    } else if (msg.type === 'sessionList') {
+      // Update the session dropdown
+      sessionSelect.innerHTML = '';
+      if (msg.sessions && msg.sessions.length > 0) {
+        msg.sessions.forEach(function(s) {
+          var opt = document.createElement('option');
+          opt.value = s.id;
+          var date = new Date(s.timestamp);
+          var label = s.title + ' (' + date.toLocaleDateString() + ' ' + date.toLocaleTimeString().substring(0,5) + ')';
+          opt.textContent = label;
+          if (s.isActive) opt.selected = true;
+          sessionSelect.appendChild(opt);
+        });
+      } else {
+        var empty = document.createElement('option');
+        empty.value = '';
+        empty.textContent = 'No saved sessions';
+        sessionSelect.appendChild(empty);
+      }
+    } else if (msg.type === 'loadHistory') {
+      // Load a saved chat history into the view
+      messagesEl.innerHTML = '';
+      attachedFiles = [];
+      renderFileChips();
+      if (msg.history && msg.history.length > 0) {
+        msg.history.forEach(function(m) {
+          if (m.role === 'user') {
+            addMsg('user', m.content.split('\\n--- Attached file context ---')[0].trim());
+          } else if (m.role === 'assistant') {
+            var div = document.createElement('div');
+            div.className = 'msg assistant';
+            var body = document.createElement('span'); body.className = 'body';
+            // Use pre-rendered HTML if provided, otherwise plain text
+            if (m.html) {
+              body.innerHTML = m.html;
+            } else {
+              body.textContent = m.content;
+            }
+            div.appendChild(body);
+            messagesEl.appendChild(div);
+          }
+        });
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+      if (msg.model) {
+        modelBtn.textContent = 'Model: ' + msg.model;
+      }
     }
   });
 
@@ -789,15 +1239,23 @@ export class OllamaChatPanel {
   }
 
   sendBtn.addEventListener('click', send);
+  cancelBtn.addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
   inputEl.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send(); }
   });
   modelBtn.addEventListener('click', () => vscode.postMessage({ type: 'selectModel' }));
   clearBtn.addEventListener('click', () => vscode.postMessage({ type: 'clear' }));
+  newChatBtn.addEventListener('click', () => vscode.postMessage({ type: 'newSession' }));
+  sessionSelect.addEventListener('change', function() {
+    var sid = sessionSelect.value;
+    if (sid) vscode.postMessage({ type: 'loadSession', sessionId: sid });
+  });
   document.getElementById('attachFileBtn').addEventListener('click', () => vscode.postMessage({ type: 'attachFile' }));
   document.getElementById('attachActiveBtn').addEventListener('click', () => vscode.postMessage({ type: 'attachActiveEditor' }));
   document.getElementById('attachSelectionBtn').addEventListener('click', () => vscode.postMessage({ type: 'attachSelection' }));
   inputEl.focus();
+  // Notify the extension host that the webview is ready to receive messages
+  vscode.postMessage({ type: 'ready' });
 </script>
 </body>
 </html>`;

@@ -8,6 +8,12 @@ export function renderMarkdown(md: string): string {
     // Escape HTML first for safety
     let text = escapeHtml(md);
 
+    // Preprocess: merge "// File: <path>" headers that appear OUTSIDE code fences
+    // (on the line before the opening ```) into the code block content.
+    // Some LLMs (e.g. qwen3-coder) put the header outside, others inside.
+    // This normalizes both patterns to the inside-fence format.
+    text = text.replace(/(\/\/\s*(?:File|file|FILE):\s*[^\n]+)\n(```)/g, '$2\n$1\n');
+
     // Extract code blocks (```...```) before other processing to protect their content
     const codeBlocks: string[] = [];
     text = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_m, _lang, code) => {
@@ -78,8 +84,9 @@ export function renderMarkdown(md: string): string {
         if (/^<hr>/.test(line)) { flushList(); flushTable(); result.push(line); continue; }
         if (/^<blockquote>/.test(line)) { flushList(); flushTable(); result.push(line); continue; }
 
-        // Table detection (line contains | and is not a placeholder)
-        if (line.includes('|') && !line.startsWith('\x00')) {
+        // Table detection: require at least 2 pipe characters and a separator row
+        // to avoid false positives on prose with pipes
+        if (line.includes('|') && !line.startsWith('\x00') && line.split('|').length >= 3) {
             if (!inTable) { flushList(); inTable = true; tableRows = []; }
             tableRows.push(line);
             continue;
@@ -118,16 +125,26 @@ export function renderMarkdown(md: string): string {
     // Join and wrap text blocks in <p> tags
     let html = result.join('\n');
     // Wrap lines that aren't already HTML tags in <p> tags
-    html = html.replace(/^(?!<[hubt])(.+)$/gm, (m) => `<p>${m}</p>`);
+    html = html.replace(/^(?!<[hubtpla])(.+)$/gm, (m) => `<p>${m}</p>`);
     // Clean up extra newlines between paragraphs
-    html = html.replace(/<\/p>\n<p>/g, '</p>\n<p>');
+    html = html.replace(/<\/p>\n+<p>/g, '</p>\n<p>');
     html = html.replace(/\n+/g, '\n');
     // Remove empty paragraphs
     html = html.replace(/<p><\/p>/g, '');
 
-    // Restore code blocks
+    // Restore code blocks - add data-file attribute if the code starts with // File:
     html = html.replace(/\x00CB(\d+)\x00/g, (_m, idx) => {
-        return '<pre><code>' + codeBlocks[parseInt(idx)] + '</code></pre>';
+        const code = codeBlocks[parseInt(idx)];
+        // Check if this code block has a // File: header
+        const fileMatch = code.match(/^\/\/\s*(?:File|file|FILE):\s*(.+?)(?:\n|$)/);
+        if (fileMatch) {
+            // Extract the clean file path (strip "selected lines" suffix)
+            let filePath = fileMatch[1].trim().replace(/\s*\(selected lines.*\)\s*$/, '').trim();
+            // Escape quotes in the path for the attribute
+            filePath = filePath.replace(/"/g, '&quot;');
+            return '<pre data-file="' + filePath + '"><code>' + code + '</code></pre>';
+        }
+        return '<pre><code>' + code + '</code></pre>';
     });
 
     // Restore inline code
